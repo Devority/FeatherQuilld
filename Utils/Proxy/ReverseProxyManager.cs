@@ -1326,7 +1326,10 @@ public sealed class ReverseProxyManager
         };
 
         if (RunReloadProcess(reloadPsi, "caddy", out var reloadOutput))
+        {
+            PersistCaddyBootConfig(configPath);
             return;
+        }
 
         if (!ReloadFailureMeansNotRunning(reloadOutput))
             return;
@@ -1340,7 +1343,10 @@ public sealed class ReverseProxyManager
             _logger?.Warning(LoggerTypes.Proxy, $"Caddy reload was refused but a Caddy process is running retrying reload ({attempt}/3)");
             Thread.Sleep(2_000 * attempt);
             if (RunReloadProcess(reloadPsi, "caddy", out reloadOutput))
+            {
+                PersistCaddyBootConfig(configPath);
                 return;
+            }
         }
 
         if (!ShouldStartCaddy(reloadOutput, CountRunningCaddyProcesses()))
@@ -1359,7 +1365,108 @@ public sealed class ReverseProxyManager
             UseShellExecute = false,
         };
 
-        RunReloadProcess(startPsi, "caddy start", out _);
+        if (RunReloadProcess(startPsi, "caddy start", out _))
+            PersistCaddyBootConfig(configPath);
+    }
+
+    /// <summary>
+    /// Where the boot-time Caddy JSON lives. Configured path wins; otherwise
+    /// <c>/etc/caddy/caddy.json</c> is used only when it already exists.
+    /// </summary>
+    internal string? ResolveCaddyBootConfigPath()
+    {
+        var configured = (_config.System.Proxy.CaddyBootConfigPath ?? "").Trim();
+        if (configured.Equals("off", StringComparison.OrdinalIgnoreCase) ||
+            configured.Equals("none", StringComparison.OrdinalIgnoreCase) ||
+            configured.Equals("disabled", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        if (configured.Length > 0)
+            return configured;
+
+        const string autoPath = "/etc/caddy/caddy.json";
+        return File.Exists(autoPath) ? autoPath : null;
+    }
+
+    /// <summary>
+    /// Adapts the generated Caddyfile to JSON and atomically replaces the boot config,
+    /// so a Caddy restart loads the live routes instead of the last successful boot snapshot.
+    /// </summary>
+    private void PersistCaddyBootConfig(string generatedConfigPath)
+    {
+        var bootPath = ResolveCaddyBootConfigPath();
+        if (bootPath is null)
+            return;
+
+        try
+        {
+            var adaptPsi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "caddy",
+                ArgumentList = { "adapt", "--config", generatedConfigPath, "--adapter", "caddyfile" },
+                RedirectStandardError = true,
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+            };
+
+            if (!RunCaddyAdapt(adaptPsi, out var json))
+                return;
+
+            var dir = Path.GetDirectoryName(bootPath);
+            if (dir is not null && dir.Length > 0)
+                Directory.CreateDirectory(dir);
+
+            var tmp = $"{bootPath}.tmp-{Guid.NewGuid():N}";
+            File.WriteAllText(tmp, json);
+            File.Move(tmp, bootPath, overwrite: true);
+            _logger?.Info(LoggerTypes.Proxy, $"Wrote Caddy boot config → {bootPath}");
+        }
+        catch (Exception ex)
+        {
+            _logger?.Warning(LoggerTypes.Proxy, $"Could not persist Caddy boot config: {ex.Message}");
+        }
+    }
+
+    private bool RunCaddyAdapt(System.Diagnostics.ProcessStartInfo psi, out string json)
+    {
+        json = "";
+        try
+        {
+            using var proc = System.Diagnostics.Process.Start(psi);
+            if (proc is null)
+                return false;
+
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(15_000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
+                _logger?.Warning(LoggerTypes.Proxy, "caddy adapt timed out");
+                return false;
+            }
+
+            var stderr = "";
+            try { stderr = stderrTask.Result.Trim(); } catch { /* ignore */ }
+
+            if (proc.ExitCode != 0)
+            {
+                _logger?.Warning(LoggerTypes.Proxy, $"caddy adapt exit={proc.ExitCode}: {stderr}");
+                return false;
+            }
+
+            json = stdoutTask.Result.Trim();
+            if (json.StartsWith('{'))
+                return true;
+
+            _logger?.Warning(LoggerTypes.Proxy, "caddy adapt produced no JSON output");
+            json = "";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(LoggerTypes.Proxy, $"caddy adapt skipped: {ex.Message}");
+            return false;
+        }
     }
 
     /// <summary>True when the output of a failed <c>caddy reload</c> says the admin API could not be reached.</summary>

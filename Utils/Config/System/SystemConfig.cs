@@ -105,6 +105,16 @@ public class ProxyConfig
     [YamlMember(Alias = "backend_bind_host")]
     public string BackendBindHost { get; set; } = "127.0.0.1";
 
+    /// <summary>
+    /// JSON config Caddy boots from (e.g. systemd unit <c>ExecStart=caddy run --config /etc/caddy/caddy.json</c>).
+    /// After each successful reload the daemon adapts the generated Caddyfile and writes it here,
+    /// so a Caddy/service restart comes up with the current routes instead of a stale snapshot.
+    /// Empty = auto-detect <c>/etc/caddy/caddy.json</c> (only when the file already exists).
+    /// <c>off</c>/<c>none</c>/<c>disabled</c> turns the sync off.
+    /// </summary>
+    [YamlMember(Alias = "caddy_boot_config_path")]
+    public string CaddyBootConfigPath { get; set; } = "";
+
     /// <summary>Node limits for the per-WebSpace WebP/AVIF image layer (sites opt in from the panel).</summary>
     [YamlMember(Alias = "image_optimizer")]
     public ImageOptimizerConfig ImageOptimizer { get; set; } = new();
