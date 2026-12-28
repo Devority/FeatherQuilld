@@ -215,6 +215,8 @@ public sealed class WebSpaceStore : IWebSpaceFsAccess
                 WafEnabled = remote.WafEnabled,
                 WafDenyIps = SanitizeDenyIps(remote.WafDenyIps),
                 WafDenyPaths = SanitizeDenyPaths(remote.WafDenyPaths),
+                WafSettings = remote.WafSettings is null ? null : WafSettingsSanitizer.Sanitize(remote.WafSettings),
+                Performance = remote.PerformanceSettings is null ? null : PerformanceSettingsSanitizer.Sanitize(remote.PerformanceSettings),
                 BackendPort = remote.BackendPort,
                 BackendHost = NormalizeBackendHost(remote.BackendHost),
                 ContainerPort = containerPort,
@@ -591,6 +593,8 @@ public sealed class WebSpaceStore : IWebSpaceFsAccess
             space.WafEnabled = remote.WafEnabled;
             space.WafDenyIps = SanitizeDenyIps(remote.WafDenyIps);
             space.WafDenyPaths = SanitizeDenyPaths(remote.WafDenyPaths);
+            space.WafSettings = remote.WafSettings is null ? null : WafSettingsSanitizer.Sanitize(remote.WafSettings);
+            space.Performance = remote.PerformanceSettings is null ? null : PerformanceSettingsSanitizer.Sanitize(remote.PerformanceSettings);
             space.DiskLimitBytes = diskBytes;
             space.CpuLimit = cpuLimit;
             space.MemoryLimitMiB = memoryLimitMiB;
@@ -729,6 +733,10 @@ public sealed class WebSpaceStore : IWebSpaceFsAccess
             {
                 _logger?.Warning(LoggerTypes.WebSpaces, $"Failed to delete WebSpace data {dataPath}: {ex.Message}");
             }
+
+            // The firewall history and block page of a deleted WebSpace must not outlive it.
+            WafStats.Delete(_config.System.RootDirectory, uuid);
+            WafBlockPageFiles.Sync(_config.System.RootDirectory, new WebSpace { Uuid = uuid, WafEnabled = false });
 
             RebuildProxy();
             _logger?.Info(LoggerTypes.WebSpaces, $"Deleted WebSpace {uuid}");
@@ -1131,6 +1139,7 @@ public sealed class WebSpaceStore : IWebSpaceFsAccess
         int searchScanLines = ProxyAccessLogs.DefaultSearchScanLines)
     {
         var space = Get(uuid) ?? throw new InvalidOperationException($"WebSpace {uuid} not found.");
+        domain = ValidateProxyLogDomain(space, domain);
         return ProxyAccessLogs.Read(
             _config.System.RootDirectory,
             space,
@@ -1142,10 +1151,46 @@ public sealed class WebSpaceStore : IWebSpaceFsAccess
             searchScanLines);
     }
 
+    /// <summary>Rewrite the proxy config when the on-disk OWASP rules were updated since the last check.</summary>
+    public void RefreshProxyIfRulesChanged()
+    {
+        if (CorazaFiles.CrsChanged(_config.System.RootDirectory))
+        {
+            _logger?.Info(LoggerTypes.Proxy, "OWASP CRS on disk changed, rebuilding proxy config");
+            RebuildProxy();
+        }
+    }
+
+    public object GetWafStats(Guid uuid, string? range, int events)
+    {
+        var space = Get(uuid) ?? throw new InvalidOperationException($"WebSpace {uuid} not found.");
+        return WafStats.Compute(_config.System.RootDirectory, space, range, events);
+    }
+
     public void RotateProxyLogs(Guid uuid, string? domain = null)
     {
         var space = Get(uuid) ?? throw new InvalidOperationException($"WebSpace {uuid} not found.");
+        domain = ValidateProxyLogDomain(space, domain);
         ProxyAccessLogs.RotateSpace(_config.System.RootDirectory, space, domain);
+    }
+
+    /// <summary>
+    /// The domain query parameter is used as a log file name; only domains that
+    /// actually belong to the WebSpace are accepted. An empty value keeps the
+    /// previous behaviour (all domains of the space).
+    /// </summary>
+    private static string? ValidateProxyLogDomain(WebSpace space, string? domain)
+    {
+        if (string.IsNullOrWhiteSpace(domain))
+            return null;
+
+        var normalized = domain.Trim().TrimEnd('.').ToLowerInvariant();
+        if (!WebSpaceValidation.IsValidDomain(normalized) ||
+            !space.Domains.Any(d => !string.IsNullOrWhiteSpace(d) &&
+                string.Equals(d.Trim().TrimEnd('.'), normalized, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException($"Domain '{domain}' is not part of this WebSpace.");
+
+        return normalized;
     }
 
     private static string TailText(string text, int lines)
@@ -1586,16 +1631,20 @@ public sealed class WebSpaceStore : IWebSpaceFsAccess
         switch (normalized)
         {
             case "start":
+                space.ExpectedState = WebSpaceState.Running;
                 EnsureBackendPort(space);
                 _runtime.StartAsync(space, fsPath, space.Startup).GetAwaiter().GetResult();
                 break;
             case "stop":
+                space.ExpectedState = WebSpaceState.Stopped;
                 _runtime.StopAsync(space, kill: false).GetAwaiter().GetResult();
                 break;
             case "kill":
+                space.ExpectedState = WebSpaceState.Stopped;
                 _runtime.StopAsync(space, kill: true).GetAwaiter().GetResult();
                 break;
             case "restart":
+                space.ExpectedState = WebSpaceState.Running;
                 EnsureBackendPort(space);
                 _runtime.RestartAsync(space, fsPath, space.Startup).GetAwaiter().GetResult();
                 break;
@@ -1773,8 +1822,26 @@ public sealed class WebSpaceStore : IWebSpaceFsAccess
             var value = (raw ?? "").Trim();
             if (value.Length == 0 || value.Length > 64)
                 continue;
-            if (!System.Net.IPAddress.TryParse(value.Split('/')[0], out _))
+            // Accept only "ip" or "ip/prefix". The old code validated just the part
+            // before the slash and then kept the whole string, so
+            // "1.1.1.1/0\n  proxy_pass http://10.0.0.5:80;" reached the generated
+            // nginx/Caddy config verbatim.
+            var parts = value.Split('/');
+            if (parts.Length > 2 || !System.Net.IPAddress.TryParse(parts[0], out var address))
                 continue;
+            if (parts.Length == 2)
+            {
+                if (!int.TryParse(parts[1], out var prefixLength))
+                    continue;
+                var maxPrefix = address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 32 : 128;
+                if (prefixLength < 0 || prefixLength > maxPrefix)
+                    continue;
+                value = parts[0] + "/" + prefixLength;
+            }
+            else
+            {
+                value = parts[0];
+            }
             if (!result.Contains(value, StringComparer.OrdinalIgnoreCase))
                 result.Add(value);
         }
@@ -1782,6 +1849,9 @@ public sealed class WebSpaceStore : IWebSpaceFsAccess
     }
 
     /// <summary>Normalize URI path denylist; rejects traversal and ACME challenge paths.</summary>
+    private static readonly System.Text.RegularExpressions.Regex SafeDenyPathPattern =
+        new(@"^/[A-Za-z0-9._~\-/%*+@=]{0,255}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
     internal static List<string> SanitizeDenyPaths(IEnumerable<string>? paths)
     {
         var result = new List<string>();
@@ -1804,6 +1874,11 @@ public sealed class WebSpaceStore : IWebSpaceFsAccess
             while (value.Contains("//", StringComparison.Ordinal))
                 value = value.Replace("//", "/", StringComparison.Ordinal);
             if (value is "/" or "")
+                continue;
+            // Paths are written into nginx, Caddy and Traefik configs. Only allow a
+            // safe URL character set so a value can never add config lines or
+            // break out of a quoted matcher.
+            if (!SafeDenyPathPattern.IsMatch(value))
                 continue;
             if (!result.Contains(value, StringComparer.OrdinalIgnoreCase))
                 result.Add(value);
@@ -1875,6 +1950,9 @@ public sealed class WebSpaceStore : IWebSpaceFsAccess
 
                 if (string.IsNullOrWhiteSpace(space.State))
                     space.State = space.Runtime == "static" ? WebSpaceState.Running : WebSpaceState.Stopped;
+
+                // Sites saved before this field existed: what they were doing is what was wanted.
+                space.ExpectedState ??= space.State;
 
                 _spaces[space.Uuid] = space;
                 if (metaPath.EndsWith("site.json", StringComparison.Ordinal))

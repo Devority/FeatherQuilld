@@ -84,6 +84,26 @@ public sealed class PanelClient : IPanelClient
         return UnwrapData<PanelWebSpaceConfig>(json, $"webspace {uuid}");
     }
 
+    /// <summary>GET /api/quilld-remote/webspaces UUIDs of every WebSpace assigned to this node.</summary>
+    public async Task<IReadOnlyList<Guid>> FetchWebSpaceUuidsAsync(CancellationToken cancellationToken = default)
+    {
+        var json = await SendWithRetryAsync(
+            HttpMethod.Get,
+            "/api/quilld-remote/webspaces",
+            acceptYaml: false,
+            cancellationToken);
+
+        var data = UnwrapData<PanelWebSpaceList>(json, "webspace list");
+        var uuids = new List<Guid>();
+        foreach (var item in data.Webspaces ?? [])
+        {
+            if (item?.Uuid is { } raw && Guid.TryParse(raw, out var uuid))
+                uuids.Add(uuid);
+        }
+
+        return uuids;
+    }
+
     /// <summary>GET /api/quilld-remote/webspaces/{uuid}/install egg install script from the panel.</summary>
     public async Task<PanelInstallScript> FetchWebSpaceInstallAsync(
         Guid uuid,
@@ -505,4 +525,14 @@ public sealed class PanelNodeInfo
 
     [JsonPropertyName("maintenance_mode")]
     public bool MaintenanceMode { get; set; }
+}
+
+public sealed class PanelWebSpaceList
+{
+    public List<PanelWebSpaceRef>? Webspaces { get; set; }
+}
+
+public sealed class PanelWebSpaceRef
+{
+    public string? Uuid { get; set; }
 }

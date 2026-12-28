@@ -2,6 +2,7 @@ using System.Formats.Tar;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using FeatherQuilld.Plugins.Events;
+using FeatherQuilld.Utils.IO;
 using FeatherQuilld.Utils.Logger;
 using FeatherQuilld.Utils.WebSpaces.Backups;
 using AppConfig = FeatherQuilld.Utils.Config.Config;
@@ -18,6 +19,7 @@ public sealed class WebSpaceBackupService
     private readonly BackupJobProgressService? _jobs;
     private readonly AppLogger? _logger;
     private readonly IEventBus _events;
+    private readonly WebSpaceActivityReporter? _activity;
 
     public WebSpaceBackupService(
         AppConfig config,
@@ -25,8 +27,10 @@ public sealed class WebSpaceBackupService
         IBackupObjectStore store,
         AppLogger? logger = null,
         BackupJobProgressService? jobs = null,
-        IEventBus? events = null)
+        IEventBus? events = null,
+        WebSpaceActivityReporter? activity = null)
     {
+        _activity = activity;
         _config = config;
         _spaces = spaces;
         _store = store;
@@ -67,10 +71,12 @@ public sealed class WebSpaceBackupService
                 var bytes = result.GetType().GetProperty("bytes")?.GetValue(result) as long?;
                 var checksum = result.GetType().GetProperty("checksum")?.GetValue(result) as string;
                 jobs.MarkCompleted(job.JobId, backupUuid == Guid.Empty ? null : backupUuid, bytes, checksum);
+                _activity?.Report(uuid, "backup_completed", new { backup_uuid = backupUuid, bytes });
             }
             catch (Exception ex)
             {
                 jobs.MarkFailed(job.JobId, ex.Message);
+                _activity?.Report(uuid, "backup_failed", new { error = ex.Message });
             }
         });
         return job;
@@ -87,10 +93,12 @@ public sealed class WebSpaceBackupService
             {
                 Restore(uuid, backupUuid, selected);
                 jobs.MarkCompleted(job.JobId, backupUuid);
+                _activity?.Report(uuid, "backup_restored", new { backup_uuid = backupUuid });
             }
             catch (Exception ex)
             {
                 jobs.MarkFailed(job.JobId, ex.Message);
+                _activity?.Report(uuid, "backup_restore_failed", new { backup_uuid = backupUuid, error = ex.Message });
             }
         });
         return job;
@@ -151,6 +159,31 @@ public sealed class WebSpaceBackupService
             }
         }
     
+    }
+
+    /// <summary>Parses a schedule backup payload such as "keep=7"; 0 means keep everything.</summary>
+    public static int ParseRetention(string? payload)
+    {
+        if (string.IsNullOrWhiteSpace(payload))
+            return 0;
+        var m = System.Text.RegularExpressions.Regex.Match(payload, @"keep\s*=\s*(\d+)");
+        if (!m.Success || !int.TryParse(m.Groups[1].Value, out var keep))
+            return 0;
+        return Math.Clamp(keep, 0, 100);
+    }
+
+    /// <summary>Deletes the oldest backups so only the newest <paramref name="keep"/> remain.</summary>
+    public int Prune(Guid uuid, int keep)
+    {
+        if (keep <= 0)
+            return 0;
+        var removed = 0;
+        foreach (var old in _store.List(uuid).OrderByDescending(x => x.CreatedAt).Skip(keep).ToList())
+        {
+            if (Delete(uuid, old.Uuid))
+                removed++;
+        }
+        return removed;
     }
 
     public bool Delete(Guid uuid, Guid backupUuid) =>
@@ -443,10 +476,50 @@ public sealed class WebSpaceBackupService
     private static void ExtractTarGz(string archivePath, string destDir)
     {
         Directory.CreateDirectory(destDir);
+        var destFull = Path.GetFullPath(destDir) + Path.DirectorySeparatorChar;
         using var file = File.OpenRead(archivePath);
         using var gzip = new GZipStream(file, CompressionMode.Decompress);
-        TarFile.ExtractToDirectory(gzip, destDir, overwriteFiles: true);
+        using var reader = new TarReader(gzip);
+        while (reader.GetNextEntry() is { } entry)
+        {
+            var name = NormalizeEntryName(entry.Name);
+            if (name.Length == 0)
+                continue;
+
+            // Links and special entries cannot be written by ExtractToFile and would
+            // abort the whole restore with an exception; skip them instead.
+            if (IsSkippedEntryType(entry.EntryType))
+                continue;
+
+            var target = Path.GetFullPath(Path.Combine(destDir, name.Replace('/', Path.DirectorySeparatorChar)));
+            if (!target.StartsWith(destFull, StringComparison.Ordinal) &&
+                !string.Equals(target.TrimEnd(Path.DirectorySeparatorChar), destFull.TrimEnd(Path.DirectorySeparatorChar), StringComparison.Ordinal))
+            {
+                throw new UnauthorizedAccessException("Archive entry escapes WebSpace root.");
+            }
+
+            // Same guard as the file service: a symlinked parent directory would
+            // pass the string check and still redirect the restore outside.
+            RootedPath.ThrowIfSymlinkEscapes(destFull, target);
+
+            if (entry.EntryType is TarEntryType.Directory or TarEntryType.DirectoryList)
+            {
+                Directory.CreateDirectory(target);
+                continue;
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            entry.ExtractToFile(target, overwrite: true);
+        }
     }
+
+    private static bool IsSkippedEntryType(TarEntryType type) => type is
+        TarEntryType.SymbolicLink or TarEntryType.HardLink or
+        TarEntryType.CharacterDevice or TarEntryType.BlockDevice or TarEntryType.Fifo or
+        TarEntryType.GlobalExtendedAttributes or TarEntryType.ExtendedAttributes or
+        TarEntryType.LongLink or TarEntryType.LongPath or
+        TarEntryType.MultiVolume or TarEntryType.RenamedOrSymlinked or
+        TarEntryType.SparseFile or TarEntryType.TapeVolume;
 
     internal static void ExtractTarGzSelected(string archivePath, string destDir, IReadOnlyList<string> paths)
     {
@@ -469,6 +542,10 @@ public sealed class WebSpaceBackupService
             {
                 throw new UnauthorizedAccessException("Archive entry escapes WebSpace root.");
             }
+
+            // Same guard as the file service: a symlinked parent directory would
+            // pass the string check and still redirect the restore outside.
+            RootedPath.ThrowIfSymlinkEscapes(destFull, target);
 
             if (entry.EntryType is TarEntryType.Directory or TarEntryType.DirectoryList)
             {

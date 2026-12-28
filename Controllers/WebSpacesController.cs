@@ -50,6 +50,12 @@ public sealed class WebSpacesController : ControllerBase
     public ActionResult<IReadOnlyList<WebSpaceResponse>> List() =>
         Ok(_spaces.List().Select(_spaces.ToResponse).ToList());
 
+    /// <summary>Latest background health check of every WebSpace, for the panel's uptime monitoring.</summary>
+    [HttpGet("health")]
+    [ProducesResponseType(typeof(IReadOnlyList<WebSpaceHealthEntry>), StatusCodes.Status200OK)]
+    public ActionResult<IReadOnlyList<WebSpaceHealthEntry>> Health([FromServices] WebSpaceHealthMonitor monitor) =>
+        Ok(monitor.Latest);
+
     [HttpGet("{uuid:guid}")]
     [ProducesResponseType(typeof(WebSpaceResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
@@ -105,6 +111,7 @@ public sealed class WebSpacesController : ControllerBase
 
     [HttpGet("{uuid:guid}/proxy-logs")]
     [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public IActionResult ProxyLogs(
         Guid uuid,
@@ -119,6 +126,26 @@ public sealed class WebSpacesController : ControllerBase
         {
             return Ok(_spaces.GetProxyLogs(uuid, domain, lines, days, q, regex, scan_lines));
         }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+        catch (InvalidOperationException)
+        {
+            return NotFound(new { error = "WebSpace not found." });
+        }
+    }
+
+    [HttpGet("{uuid:guid}/waf/stats")]
+    [EnableRateLimiting("expensive")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public IActionResult WafStats(Guid uuid, [FromQuery] string? range = "24h", [FromQuery] int events = 50)
+    {
+        try
+        {
+            return Ok(_spaces.GetWafStats(uuid, range, events));
+        }
         catch (InvalidOperationException)
         {
             return NotFound(new { error = "WebSpace not found." });
@@ -128,6 +155,7 @@ public sealed class WebSpacesController : ControllerBase
     [HttpPost("{uuid:guid}/proxy-logs/rotate")]
     [EnableRateLimiting("expensive")]
     [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public IActionResult RotateProxyLogs(Guid uuid, [FromQuery] string? domain = null)
     {
@@ -135,6 +163,10 @@ public sealed class WebSpacesController : ControllerBase
         {
             _spaces.RotateProxyLogs(uuid, domain);
             return Ok(new { ok = true, domain = string.IsNullOrWhiteSpace(domain) ? null : domain.Trim().ToLowerInvariant() });
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
         }
         catch (InvalidOperationException)
         {
@@ -327,7 +359,7 @@ public sealed class WebSpacesController : ControllerBase
     /// <c>{"event":"send command","args":["&lt;line&gt;"]}</c>.
     /// </summary>
     [AllowAnonymous]
-    [HttpGet("{uuid:guid}/ws")]
+    [HttpWebSocket("{uuid:guid}/ws")]
     public async Task ConsoleWs(Guid uuid, CancellationToken cancellationToken)
     {
         if (!HttpContext.WebSockets.IsWebSocketRequest)
@@ -748,6 +780,35 @@ public sealed class WebSpacesController : ControllerBase
         {
             return NotFound(new { error = "WebSpace not found." });
         }
+    }
+
+    /// <summary>Utilization samples (one per minute, last 24h kept in memory) for usage graphs.</summary>
+    [HttpGet("{uuid:guid}/utilization/history")]
+    public IActionResult UtilizationHistory(
+        Guid uuid,
+        [FromServices] WebSpaceStore spaces,
+        [FromServices] WebSpaceUsageHistory history,
+        [FromQuery] int minutes = 60)
+    {
+        if (spaces.Get(uuid) is null)
+            return NotFound(new { error = "WebSpace not found." });
+        minutes = Math.Clamp(minutes, 1, 1440);
+        var since = DateTimeOffset.UtcNow.AddMinutes(-minutes);
+        return Ok(new
+        {
+            uuid,
+            minutes,
+            samples = history.Get(uuid, since).Select(s => new
+            {
+                at = s.At.ToUnixTimeSeconds(),
+                cpu_percent = s.CpuPercent,
+                memory_used_bytes = s.MemoryUsedBytes,
+                disk_used_bytes = s.DiskUsedBytes,
+                network_rx_bytes = s.NetworkRxBytes,
+                network_tx_bytes = s.NetworkTxBytes,
+                bandwidth_used_bytes = s.BandwidthUsedBytes,
+            }),
+        });
     }
 
     [HttpPost("{uuid:guid}/bandwidth/reset")]

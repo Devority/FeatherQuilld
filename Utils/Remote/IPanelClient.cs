@@ -15,6 +15,9 @@ public interface IPanelClient
 
     Task<PanelWebSpaceConfig> FetchWebSpaceAsync(Guid uuid, CancellationToken cancellationToken = default);
 
+    /// <summary>GET /api/quilld-remote/webspaces — authoritative UUID list for this node (reconcile).</summary>
+    Task<IReadOnlyList<Guid>> FetchWebSpaceUuidsAsync(CancellationToken cancellationToken = default);
+
     Task<PanelInstallScript> FetchWebSpaceInstallAsync(Guid uuid, CancellationToken cancellationToken = default);
 
     Task ReportWebSpaceInstallAsync(

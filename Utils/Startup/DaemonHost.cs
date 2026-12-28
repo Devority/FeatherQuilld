@@ -2,6 +2,7 @@ using FeatherQuilld.Controllers;
 using FeatherQuilld.Middleware;
 using FeatherQuilld.Utils.Config.System;
 using FeatherQuilld.Utils.Ftp;
+using FeatherQuilld.Utils.Observability;
 using FeatherQuilld.Utils.Plugins;
 using FeatherQuilld.Utils.Proxy;
 using FeatherQuilld.Utils.Remote;
@@ -10,6 +11,7 @@ using FeatherQuilld.Utils.Sentry;
 using FeatherQuilld.Utils.WebSpaces;
 using FeatherQuilld.Utils.WebSpaces.Disk;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.OpenApi;
@@ -156,6 +158,17 @@ public sealed class DaemonHost
         if (spaces is not null)
             Logger.Info(LoggerTypes.WebSpaces, $"{spaces.List().Count} WebSpace(s) loaded");
 
+        if (config.Api.Metrics.Enabled)
+        {
+            var where = ObservabilitySetup.DedicatedListenUrl(config) ?? "API port";
+            var access = config.Api.Metrics.AllowAnonymous ? "no token" : "bearer token";
+            Logger.Info(LoggerTypes.WebServer,
+                $"Prometheus metrics → {ObservabilityAccess.NormalizedMetricsPath(config.Api.Metrics)} on {where} ({access}{(config.Api.Metrics.AllowedIps.Count > 0 ? ", IP allowlist" : "")})");
+        }
+
+        if (config.Api.Health.Enabled)
+            Logger.Info(LoggerTypes.WebServer, $"Health probes → {ObservabilityAccess.LivePath}, {ObservabilityAccess.ReadyPath}");
+
         if (config.Sftp.Enabled)
             Logger.Info(LoggerTypes.Application, $"SFTP → 0.0.0.0:{config.Sftp.Port}");
         else
@@ -197,6 +210,8 @@ public sealed class DaemonHost
         builder.Services.AddSingleton<PanelClient>();
         builder.Services.AddSingleton<IPanelClient>(sp => sp.GetRequiredService<PanelClient>());
         builder.Services.AddHostedService<PanelSyncService>();
+        builder.Services.AddSingleton<Utils.Proxy.ImageOptimizer.ImageOptimizerService>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<Utils.Proxy.ImageOptimizer.ImageOptimizerService>());
         builder.Services.AddSingleton<ReverseProxyManager>();
         builder.Services.AddSingleton<StaticFileServerManager>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<StaticFileServerManager>());
@@ -273,6 +288,15 @@ public sealed class DaemonHost
                 sp.GetRequiredService<ReverseProxyManager>(),
                 sp.GetService<AppLogger>()));
         builder.Services.AddHostedService<Utils.WebSpaces.WebSpaceScheduleHostedService>();
+        builder.Services.AddSingleton(_ => new Utils.WebSpaces.WebSpaceUsageHistory());
+        builder.Services.AddHostedService<Utils.WebSpaces.WebSpaceUsageSamplerHostedService>();
+        builder.Services.AddSingleton(sp =>
+            new Utils.WebSpaces.WebSpaceHealthMonitor(
+                sp.GetRequiredService<AppConfig>(),
+                sp.GetRequiredService<WebSpaceStore>(),
+                sp.GetRequiredService<Utils.Docker.WebSpaceRuntime>().InspectStateAsync,
+                sp.GetService<AppLogger>()));
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<Utils.WebSpaces.WebSpaceHealthMonitor>());
         builder.Services.AddHostedService(sp =>
             new Utils.WebSpaces.WebSpaceMountHealthHostedService(
                 sp.GetRequiredService<WebSpaceStore>(),
@@ -299,6 +323,8 @@ public sealed class DaemonHost
         builder.Services.AddSingleton<Utils.Proxy.NginxAcmeService>();
         builder.Services.AddHostedService<Utils.Proxy.AcmeRenewalHostedService>();
 
+        builder.Services.AddFeatherQuilldObservability(config);
+
         builder.Services.AddRateLimiter(options =>
         {
             options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -319,7 +345,14 @@ public sealed class DaemonHost
         builder.Services
             .AddAuthentication(BearerScheme)
             .AddScheme<AuthenticationSchemeOptions, BearerTokenAuthenticationHandler>(BearerScheme, null);
-        builder.Services.AddAuthorization();
+        // Deny by default: endpoints without an explicit [Authorize] now require an
+        // authenticated caller. Deliberately public endpoints carry [AllowAnonymous].
+        builder.Services.AddAuthorization(options =>
+        {
+            options.FallbackPolicy = new AuthorizationPolicyBuilder()
+                .RequireAuthenticatedUser()
+                .Build();
+        });
     }
 
     private static void ConfigureKestrel(WebApplicationBuilder builder, AppConfig config)
@@ -347,7 +380,11 @@ public sealed class DaemonHost
             ? $"https://{config.Api.Host}:{config.Api.Port}"
             : $"http://{config.Api.Host}:{config.Api.Port}";
 
-        builder.WebHost.UseUrls(url);
+        var metricsUrl = ObservabilitySetup.DedicatedListenUrl(config);
+        if (metricsUrl is null)
+            builder.WebHost.UseUrls(url);
+        else
+            builder.WebHost.UseUrls(url, metricsUrl);
     }
 
     private static AppLogger ConfigureLogging(WebApplicationBuilder builder, AppConfig config)
@@ -428,13 +465,20 @@ public sealed class DaemonHost
     {
         app.UseForwardedHeaders();
         app.UseExceptionHandler();
+        app.UseFeatherQuilldObservabilityGuard();
 
         // Match ConfigureLogging: Development or config.debug → per-request traces.
         if (app.Environment.IsDevelopment() || config.Debug)
             app.UseMiddleware<RequestResponseLoggingMiddleware>();
 
         if (config.Api.Ssl.Enabled)
-            app.UseHttpsRedirection();
+        {
+            // The dedicated metrics listener is plain HTTP: never redirect scrapes / probes to HTTPS.
+            if (ObservabilityAccess.HasDedicatedPort(config.Api))
+                app.UseWhen(ctx => ctx.Connection.LocalPort != config.Api.Metrics.Port, b => b.UseHttpsRedirection());
+            else
+                app.UseHttpsRedirection();
+        }
 
         app.UseCors();
         app.UseRateLimiter();
@@ -443,7 +487,7 @@ public sealed class DaemonHost
         app.UseAuthorization();
 
         app.UseHttpMetrics();
-        app.MapMetrics().RequireAuthorization();
+        app.MapFeatherQuilldObservability(config);
 
         pluginManager.ConfigurePipeline(app);
 

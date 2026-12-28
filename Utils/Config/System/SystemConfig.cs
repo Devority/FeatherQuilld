@@ -24,6 +24,13 @@ public class SystemConfig
     public string VmountDirectory { get; set; } = "/var/lib/featherquilld/vmounts";
     public string FusequotaPath { get; set; } = "fusequota";
 
+    /// <summary>
+    /// Path to the <c>fqctl</c> helper (umount-lazy / chown-r / mount-bind).
+    /// Override with env <c>FQCTL_BIN</c>. Falls back to system umount/chown when missing.
+    /// </summary>
+    [YamlMember(Alias = "fqctl_path")]
+    public string FqctlPath { get; set; } = "fqctl";
+
     /// <summary><c>none</c> or <c>fuse_quota</c>. Default is FuseQuota. Explicit <c>none</c>/<c>off</c>/<c>disabled</c> hard-disables FUSE.</summary>
     public string DiskLimiterMode { get; set; } = "fuse_quota";
 
@@ -97,6 +104,72 @@ public class ProxyConfig
     /// </summary>
     [YamlMember(Alias = "backend_bind_host")]
     public string BackendBindHost { get; set; } = "127.0.0.1";
+
+    /// <summary>
+    /// JSON config Caddy boots from (e.g. systemd unit <c>ExecStart=caddy run --config /etc/caddy/caddy.json</c>).
+    /// After each successful reload the daemon adapts the generated Caddyfile and writes it here,
+    /// so a Caddy/service restart comes up with the current routes instead of a stale snapshot.
+    /// Empty = auto-detect <c>/etc/caddy/caddy.json</c> (only when the file already exists).
+    /// <c>off</c>/<c>none</c>/<c>disabled</c> turns the sync off.
+    /// </summary>
+    [YamlMember(Alias = "caddy_boot_config_path")]
+    public string CaddyBootConfigPath { get; set; } = "";
+
+    /// <summary>Node limits for the per-WebSpace WebP/AVIF image layer (sites opt in from the panel).</summary>
+    [YamlMember(Alias = "image_optimizer")]
+    public ImageOptimizerConfig ImageOptimizer { get; set; } = new();
+}
+
+public class ImageOptimizerConfig
+{
+    /// <summary>Master switch: false keeps the image layer off for every WebSpace on this node.</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>Loopback port the proxy forwards eligible image requests to (bound on <c>backend_bind_host</c>).</summary>
+    public int Port { get; set; } = 8995;
+
+    /// <summary>Converted image cache. Empty = <c>{root_directory}/image-cache</c>.</summary>
+    [YamlMember(Alias = "cache_directory")]
+    public string CacheDirectory { get; set; } = "";
+
+    /// <summary>Simultaneous conversions on the node. 0 = half the CPU cores (at least 1).</summary>
+    [YamlMember(Alias = "max_concurrency")]
+    public int MaxConcurrency { get; set; }
+
+    /// <summary>Hard ceiling for source images; the per-site value can only be lower.</summary>
+    [YamlMember(Alias = "max_source_mb")]
+    public int MaxSourceMb { get; set; } = 25;
+
+    /// <summary>Images with more pixels than this (width × height) are never decoded.</summary>
+    [YamlMember(Alias = "max_pixels")]
+    public long MaxPixels { get; set; } = 40_000_000;
+
+    /// <summary>A single conversion is aborted after this many seconds and the original is served.</summary>
+    [YamlMember(Alias = "timeout_seconds")]
+    public int TimeoutSeconds { get; set; } = 15;
+
+    /// <summary>New conversions per WebSpace per minute; past this the original is served.</summary>
+    [YamlMember(Alias = "conversions_per_minute")]
+    public int ConversionsPerMinute { get; set; } = 120;
+
+    /// <summary>Hard ceiling for one site's cache; the per-site value can only be lower.</summary>
+    [YamlMember(Alias = "max_cache_mb_per_site")]
+    public int MaxCacheMbPerSite { get; set; } = 4096;
+
+    /// <summary>Stop writing new cache files when the cache disk has less free space than this.</summary>
+    [YamlMember(Alias = "min_free_disk_mb")]
+    public int MinFreeDiskMb { get; set; } = 1024;
+
+    /// <summary>
+    /// Node-wide budget (MiB) for image bodies buffered in memory for conversion. When it is used up, further
+    /// upstream images are streamed to the visitor untouched instead of being buffered.
+    /// </summary>
+    [YamlMember(Alias = "max_buffered_source_mb")]
+    public int MaxBufferedSourceMb { get; set; } = 256;
+
+    /// <summary>Upstream body reads that make no progress for this many seconds are aborted (a stalled backend).</summary>
+    [YamlMember(Alias = "upstream_idle_timeout_seconds")]
+    public int UpstreamIdleTimeoutSeconds { get; set; } = 30;
 }
 
 public class DnsConfig
@@ -113,6 +186,13 @@ public class DnsConfig
 public class MailConfig
 {
     public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// Mail stack backend: <c>docker-mailserver</c> (default) or <c>mailcow</c>.
+    /// Unknown values are reported by the mail API instead of silently switching.
+    /// </summary>
+    [YamlMember(Alias = "backend")]
+    public string Backend { get; set; } = "docker-mailserver";
 
     /// <summary>Public mail hostname for MX records (defaults to mail.{domain}).</summary>
     public string Hostname { get; set; } = "";
@@ -132,6 +212,62 @@ public class MailConfig
 
     [YamlMember(Alias = "dkim_selector")]
     public string DkimSelector { get; set; } = "mail";
+
+    /// <summary>Settings that only apply when <see cref="Backend"/> is <c>mailcow</c>.</summary>
+    public MailcowConfig Mailcow { get; set; } = new();
+}
+
+public class MailcowConfig
+{
+    /// <summary>Directory that holds mailcow's compose file and its <c>data/</c> tree.</summary>
+    [YamlMember(Alias = "path")]
+    public string Path { get; set; } = "";
+
+    /// <summary>
+    /// Base URL of the mailcow UI used for API calls, e.g. <c>https://mail.example.com</c>.
+    /// When empty the panel derives it from <c>mail.hostname</c> plus the HTTPS port.
+    /// </summary>
+    [YamlMember(Alias = "url")]
+    public string Url { get; set; } = "";
+
+    /// <summary>API key with write access. When empty the panel reads <c>feather-api-key</c> next to the compose file.</summary>
+    [YamlMember(Alias = "api_key")]
+    public string ApiKey { get; set; } = "";
+
+    /// <summary>Host port of the mailcow UI/HTTP endpoint (default avoids clashing with the panel's Traefik).</summary>
+    [YamlMember(Alias = "http_port")]
+    public int HttpPort { get; set; } = 8080;
+
+    /// <summary>Host port of the mailcow UI/HTTPS endpoint.</summary>
+    [YamlMember(Alias = "https_port")]
+    public int HttpsPort { get; set; } = 8443;
+
+    /// <summary>
+    /// Skip mailcow's own ACME client (default true): certificates are expected to
+    /// come from the panel's reverse proxy instead of mailcow binding port 80.
+    /// </summary>
+    [YamlMember(Alias = "skip_acme")]
+    public bool SkipAcme { get; set; } = true;
+
+    /// <summary>IMAP/SMTP host used for probes; falls back to <c>mail.hostname</c>.</summary>
+    [YamlMember(Alias = "mail_host")]
+    public string MailHost { get; set; } = "";
+
+    /// <summary>
+    /// Max. number of mailboxes mailcow allows per domain the panel creates. mailcow reads
+    /// this as a hard cap (<c>functions.mailbox.inc.php: count &gt;= mailboxes</c>), so 0
+    /// means "no mailboxes at all" — a real number is required, otherwise every mailbox on
+    /// an auto-created domain fails with <c>max_mailbox_exceeded</c>.
+    /// </summary>
+    [YamlMember(Alias = "domain_mailbox_limit")]
+    public int DomainMailboxLimit { get; set; } = 10;
+
+    /// <summary>
+    /// Accept mailcow's certificate even when it is self-signed (typical when the
+    /// panel's reverse proxy terminates ACME and mailcow serves its default cert).
+    /// </summary>
+    [YamlMember(Alias = "insecure_tls")]
+    public bool InsecureTls { get; set; }
 }
 
 public class SystemUserConfig
