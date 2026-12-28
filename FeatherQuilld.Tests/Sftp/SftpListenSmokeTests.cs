@@ -137,6 +137,9 @@ public sealed class SftpListenSmokeTests : IDisposable
         public Task<PanelHealthResponse> FetchHealthAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult(new PanelHealthResponse { Success = true });
 
+        public Task<IReadOnlyList<Guid>> FetchWebSpaceUuidsAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<Guid>>(Array.Empty<Guid>());
+
         public Task<PanelWebSpaceConfig> FetchWebSpaceAsync(Guid uuid, CancellationToken cancellationToken = default) =>
             Task.FromResult(new PanelWebSpaceConfig { Uuid = uuid });
 
